@@ -1,0 +1,52 @@
+name: Build D1 USD-M flow
+run-name: D1 ${{ inputs.batch }}
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        required: true
+        type: string
+      jobs:
+        required: true
+        type: string
+      slots:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  coin-month:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.slots) }}
+      matrix:
+        include: ${{ fromJSON(inputs.jobs) }}
+    name: ${{ matrix.phase }} ${{ matrix.symbol }} ${{ matrix.month }} ${{ matrix.attempt }}
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      MONTH: ${{ matrix.month }}
+      PHASE: ${{ matrix.phase }}
+      LISTING: ${{ matrix.listing }}
+      SKETCH_INPUTS: ${{ toJSON(matrix.sketches) }}
+      NO_1S: ${{ matrix.no_1s }}
+      DAILY: ${{ matrix.daily }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install numpy==2.5.1 pyarrow==26.0.0
+      - run: |
+          df -h .
+          python runner.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d1-${{ inputs.batch }}-${{ matrix.phase }}-${{ matrix.symbol }}-${{ matrix.month }}-${{ matrix.attempt }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 2
+          compression-level: 0
+
