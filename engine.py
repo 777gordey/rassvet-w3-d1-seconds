@@ -156,6 +156,45 @@ def batches(path, period, block_size):
                     raise ValueError(f"Timestamp outside {period}: {ts.min()}..{ts.max()}")
                 yield batch
 
+class MissingTickDays(ValueError):
+    def __init__(self, days):
+        self.days = days
+        super().__init__("Missing tick days: " + ", ".join(str(day) for day in days))
+
+def input_batches(args, archive_log):
+    def stream(period, path, digest):
+        archive_log.append({"name": path.name, "sha256": digest, "bytes": path.stat().st_size})
+        yield from batches(path, period, args.block_mib << 20)
+
+    for period, (path, digest) in archives(args):
+        if len(period) != 7 or not args.repair_day:
+            for batch in stream(period, path, digest):
+                yield path, batch
+            continue
+        first, last = month_range(period)
+        if any(day < max(first,args.listing) or day > last for day in args.repair_day):
+            raise ValueError(f"Repair date outside {period}")
+        pending = iter(sorted(set(args.repair_day)))
+        next_day = next(pending, None)
+        def repaired(day):
+            new_path, new_digest = raw_archive(args.symbol, str(day), args.cache, args.raw_root)
+            for batch in stream(str(day),new_path,new_digest):
+                yield new_path, batch
+        for batch in stream(period, path, digest):
+            ts = batch.column("transact_time").to_numpy()
+            starts = boundaries(ts//DAY_MS)
+            for lo,hi in zip(starts,np.r_[starts[1:],len(ts)]):
+                observed = day_for(ts[lo])
+                while next_day is not None and next_day < observed:
+                    yield from repaired(next_day)
+                    next_day = next(pending,None)
+                if next_day == observed:
+                    raise ValueError(f"Daily repair would duplicate existing monthly ticks for {observed}")
+                yield path,batch.slice(int(lo),int(hi-lo))
+        while next_day is not None:
+            yield from repaired(next_day)
+            next_day = next(pending,None)
+
 def hist_update(counter, values):
     codes = np.floor(np.log2(values) * BINS_PER_DOUBLING).astype(np.int32)
     amin = int(codes.min())
@@ -352,45 +391,43 @@ def engine(args):
         print(f"{args.phase} {args.symbol} {day}: {day_ticks} ticks, {len(seconds['volume'])} seconds", flush=True)
 
     try:
-        for period, (path, digest) in archives(args):
-            archives_used.append({"name": path.name, "sha256": digest, "bytes": path.stat().st_size})
-            for batch in batches(path, period, args.block_mib << 20):
-                ts = batch.column("transact_time").to_numpy()
-                aid = batch.column("agg_trade_id").to_numpy()
-                if first_ts is None:
-                    first_ts = int(ts[0])
-                if (last_ts is not None and ts[0] < last_ts) or np.any(ts[1:] < ts[:-1]):
-                    raise ValueError(f"Timestamp reversal in {path.name} near {int(ts[0])}")
-                if (last_id is not None and aid[0] <= last_id) or np.any(aid[1:] <= aid[:-1]):
-                    raise ValueError(f"Repeated or reversed aggregate IDs in {path.name} near {int(aid[0])}")
-                if last_ts is not None and ts[0]-last_ts > 60_000:
-                    gaps.append([last_ts, int(ts[0])])
-                for i in np.flatnonzero(np.diff(ts) > 60_000):
-                    gaps.append([int(ts[i]), int(ts[i+1])])
-                last_ts, last_id = int(ts[-1]), int(aid[-1])
-                price = batch.column("price").to_numpy()
-                qty_arrow = batch.column("quantity")
-                qty = pc.cast(qty_arrow, pa.float64()).to_numpy()
-                count = batch.column("last_trade_id").to_numpy() - batch.column("first_trade_id").to_numpy() + 1
-                buy = ~batch.column("is_buyer_maker").to_numpy(zero_copy_only=False)
-                if np.any(~np.isfinite(price) | ~np.isfinite(qty) | (price <= 0) | (qty <= 0) | (count <= 0)):
-                    raise ValueError(f"Malformed values in {path.name}")
-                starts = boundaries(ts//DAY_MS)
-                for low, high in zip(starts, np.r_[starts[1:], len(ts)]):
-                    this_day = day_for(ts[low])
-                    if this_day != day:
-                        finish_day()
-                        day, day_ticks, day_raw_unit_sum = this_day, 0, 0
-                        if not pass1:
-                            if day not in thresholds.days:
-                                raise ValueError(f"Missing same-day pass-1 receipt for {day}")
-                            current_threshold = thresholds.apply(day)
-                    day_ticks += int(high-low)
-                    day_raw_unit_sum += int(pc.sum(qty_arrow.slice(int(low), int(high-low))).as_py()*SCALE)
-                    if pass1:
-                        hist_update(day_hist, qty[low:high])
-                    day_parts.append(agg_chunk(tuple(a[low:high] for a in (ts, price, qty, count, buy)),
-                                               current_threshold[0]))
+        for path, batch in input_batches(args, archives_used):
+            ts = batch.column("transact_time").to_numpy()
+            aid = batch.column("agg_trade_id").to_numpy()
+            if first_ts is None:
+                first_ts = int(ts[0])
+            if (last_ts is not None and ts[0] < last_ts) or np.any(ts[1:] < ts[:-1]):
+                raise ValueError(f"Timestamp reversal in {path.name} near {int(ts[0])}")
+            if (last_id is not None and aid[0] <= last_id) or np.any(aid[1:] <= aid[:-1]):
+                raise ValueError(f"Repeated or reversed aggregate IDs in {path.name} near {int(aid[0])}")
+            if last_ts is not None and ts[0]-last_ts > 60_000:
+                gaps.append([last_ts, int(ts[0])])
+            for i in np.flatnonzero(np.diff(ts) > 60_000):
+                gaps.append([int(ts[i]), int(ts[i+1])])
+            last_ts, last_id = int(ts[-1]), int(aid[-1])
+            price = batch.column("price").to_numpy()
+            qty_arrow = batch.column("quantity")
+            qty = pc.cast(qty_arrow, pa.float64()).to_numpy()
+            count = batch.column("last_trade_id").to_numpy() - batch.column("first_trade_id").to_numpy() + 1
+            buy = ~batch.column("is_buyer_maker").to_numpy(zero_copy_only=False)
+            if np.any(~np.isfinite(price) | ~np.isfinite(qty) | (price <= 0) | (qty <= 0) | (count <= 0)):
+                raise ValueError(f"Malformed values in {path.name}")
+            starts = boundaries(ts//DAY_MS)
+            for low, high in zip(starts, np.r_[starts[1:], len(ts)]):
+                this_day = day_for(ts[low])
+                if this_day != day:
+                    finish_day()
+                    day, day_ticks, day_raw_unit_sum = this_day, 0, 0
+                    if not pass1:
+                        if day not in thresholds.days:
+                            raise ValueError(f"Missing same-day pass-1 receipt for {day}")
+                        current_threshold = thresholds.apply(day)
+                day_ticks += int(high-low)
+                day_raw_unit_sum += int(pc.sum(qty_arrow.slice(int(low), int(high-low))).as_py()*SCALE)
+                if pass1:
+                    hist_update(day_hist, qty[low:high])
+                day_parts.append(agg_chunk(tuple(a[low:high] for a in (ts, price, qty, count, buy)),
+                                           current_threshold[0]))
         finish_day()
     finally:
         outputs.close()
@@ -398,10 +435,9 @@ def engine(args):
         raise ValueError("No tick observations")
     required_start, required_end = month_range(args.month)
     required_start = max(args.listing, required_start)
-    for observed in days_between(required_start, required_end):
-        key = str(observed)
-        if key not in stats:
-            raise ValueError(f"No ticks for {key}; archive coverage needs independent review")
+    missing=[day for day in days_between(required_start,required_end) if str(day) not in stats]
+    if missing:
+        raise MissingTickDays(missing)
     for day_name in stats:
         if date.fromisoformat(day_name) < required_start:
             raise ValueError(f"Trades precede declared listing day: {day_name}")
@@ -438,5 +474,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Z0-9]+", args.symbol) or not re.fullmatch(r"\d{4}-\d{2}", args.month) or args.month > "2025-11":
         parser.error("Invalid symbol or month outside the seal")
-    engine(args)
+    args.repair_day = []
+    try:
+        engine(args)
+    except MissingTickDays as error:
+        if args.daily or args.month == "2025-11":
+            raise
+        args.repair_day = error.days
+        print(f"Monthly archive left empty dates. Trying checksummed daily repairs for "
+              f"{args.symbol} {args.month}: {', '.join(map(str,error.days))}", flush=True)
+        engine(args)
 
