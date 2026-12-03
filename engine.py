@@ -156,6 +156,10 @@ def batches(path, period, block_size):
                     raise ValueError(f"Timestamp outside {period}: {ts.min()}..{ts.max()}")
                 yield batch
 
+class ArchiveSequenceError(ValueError):
+    """The exchange archive violates timestamp or aggregate-ID ordering."""
+
+
 class MissingTickDays(ValueError):
     def __init__(self, days):
         self.days = days
@@ -397,9 +401,9 @@ def engine(args):
             if first_ts is None:
                 first_ts = int(ts[0])
             if (last_ts is not None and ts[0] < last_ts) or np.any(ts[1:] < ts[:-1]):
-                raise ValueError(f"Timestamp reversal in {path.name} near {int(ts[0])}")
+                raise ArchiveSequenceError(f"Timestamp reversal in {path.name} near {int(ts[0])}")
             if (last_id is not None and aid[0] <= last_id) or np.any(aid[1:] <= aid[:-1]):
-                raise ValueError(f"Repeated or reversed aggregate IDs in {path.name} near {int(aid[0])}")
+                raise ArchiveSequenceError(f"Repeated or reversed aggregate IDs in {path.name} near {int(aid[0])}")
             if last_ts is not None and ts[0]-last_ts > 60_000:
                 gaps.append([last_ts, int(ts[0])])
             for i in np.flatnonzero(np.diff(ts) > 60_000):
@@ -458,6 +462,28 @@ def engine(args):
     print(f"{args.symbol} {args.month}: {receipt['tick_rows']} ticks, {receipt['seconds_rows']} 1s rows, "
           f"{receipt['zip_bytes']} ZIP bytes, {receipt['output_bytes']} Parquet bytes, {receipt['runtime_s']} s", flush=True)
 
+def run_with_repairs(args):
+    args.repair_day = []
+    try:
+        try:
+            engine(args)
+        except MissingTickDays as error:
+            if args.daily or args.month == "2025-11":
+                raise
+            args.repair_day = error.days
+            print(f"Monthly archive left empty dates. Trying checksummed daily repairs for "
+                  f"{args.symbol} {args.month}: {', '.join(map(str,error.days))}", flush=True)
+            engine(args)
+    except ArchiveSequenceError as error:
+        if args.daily or args.month == "2025-11":
+            raise
+        print(f"Monthly archive order failed. Rebuilding the full month from checksummed daily archives: "
+              f"{args.symbol} {args.month}. {error}", flush=True)
+        args.daily = True
+        args.repair_day = []
+        engine(args)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("sketch", "build"))
@@ -474,14 +500,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Z0-9]+", args.symbol) or not re.fullmatch(r"\d{4}-\d{2}", args.month) or args.month > "2025-11":
         parser.error("Invalid symbol or month outside the seal")
-    args.repair_day = []
-    try:
-        engine(args)
-    except MissingTickDays as error:
-        if args.daily or args.month == "2025-11":
-            raise
-        args.repair_day = error.days
-        print(f"Monthly archive left empty dates. Trying checksummed daily repairs for "
-              f"{args.symbol} {args.month}: {', '.join(map(str,error.days))}", flush=True)
-        engine(args)
-
+    run_with_repairs(args)

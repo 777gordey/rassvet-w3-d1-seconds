@@ -140,7 +140,7 @@ def compare(folder, receipt, cache, flow_only=False):
 def atomic(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name+".d1tmp")
-    temporary.write_text(content, encoding="utf-8")
+    temporary.write_text(content, encoding="utf-8", newline="")
     os.replace(temporary, path)
 
 def verify(folder, cache, report, flow_only=False):
