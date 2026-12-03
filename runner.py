@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 
 from engine import checksum, download
+from verify import verify
 
 def run():
     env = os.environ
@@ -49,6 +50,19 @@ def run():
                     target.write_bytes(data)
         engine(phase, month, out, ["--sketches", str(sketches)]
                + (["--no-1s"] if no_1s else []) + (["--daily"] if daily else []))
+        if env.get("FULL_ARTIFACT") != "true":
+            try:
+                parity = verify(out, cache/"official", out/"runner-check")
+            except Exception as exc:
+                print(f"Runner reference check unavailable, transferring full artifact: {exc}", flush=True)
+            else:
+                if parity["status"] == "FAIL":
+                    receipt = json.loads((out/"receipt.json").read_text(encoding="utf-8"))
+                    (out/"runner-parity-fail.json").write_text(json.dumps(parity)+"\n", encoding="utf-8")
+                    for kind, row in receipt["files"].items():
+                        path = out/row["file"]
+                        if kind != "flow1m" and path.resolve().is_relative_to(out.resolve()):
+                            path.unlink()
     else:
         engine(phase, month, out, ["--daily"] if daily else [])
 

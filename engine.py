@@ -74,26 +74,48 @@ def raw_archive(symbol, period, cache, raw_roots):
     location = next((path for root in raw_roots
                      for path in (root / grain / "aggTrades" / symbol / name, root / symbol / name)
                      if path.is_file()), None)
-    if location is None:
-        location = cache / name
-        if not location.is_file():
-            temporary = location.with_suffix(".part")
-            download(url, temporary)
-            os.replace(temporary, location)
-    sidecar = location.with_suffix(".zip.CHECKSUM")
-    if not sidecar.is_file():
-        sidecar = cache / (name + ".CHECKSUM")
-        if not sidecar.is_file():
-            temp = sidecar.with_suffix(".part")
+    cached = cache / name
+    published_sidecar = cache / (name + ".CHECKSUM")
+
+    def expected(path):
+        fields = path.read_text(encoding="ascii").strip().split()
+        if len(fields) != 2 or not re.fullmatch(r"[a-fA-F0-9]{64}", fields[0]) or fields[1].lstrip("*") != name:
+            raise ValueError(f"Wrong checksum sidecar: {path.name}")
+        return fields[0].lower()
+
+    def public_sidecar():
+        if not published_sidecar.is_file():
+            temp = published_sidecar.with_suffix(".part")
             download(url + ".CHECKSUM", temp)
-            os.replace(temp, sidecar)
-    fields = sidecar.read_text(encoding="ascii").strip().split()
-    if len(fields) != 2 or not re.fullmatch(r"[a-fA-F0-9]{64}", fields[0]) or fields[1].lstrip("*") != name:
-        raise ValueError(f"Wrong checksum sidecar: {sidecar.name}")
-    digest = checksum(location)
-    if digest != fields[0].lower():
-        raise ValueError(f"ZIP checksum mismatch: {location}; got {digest}; expected {fields[0]}")
-    return location, digest
+            expected(temp)
+            os.replace(temp, published_sidecar)
+        return expected(published_sidecar)
+
+    wanted = None
+    if location is not None:
+        local_sidecar = location.with_suffix(".zip.CHECKSUM")
+        try:
+            wanted = expected(local_sidecar) if local_sidecar.is_file() else public_sidecar()
+            local_digest = checksum(location)
+            if local_digest == wanted:
+                return location, local_digest
+            print(f"Checksum mismatch on existing source, preserved: {location.name}", flush=True)
+        except ValueError as exc:
+            print(f"Existing source checksum invalid, preserved: {exc}", flush=True)
+    wanted = public_sidecar()
+    if cached.is_file():
+        cached_digest = checksum(cached)
+        if cached_digest == wanted:
+            return cached, cached_digest
+        os.replace(cached, cache / f"{name}.invalid-{cached_digest[:12]}")
+    temporary = cached.with_suffix(".part")
+    download(url, temporary)
+    digest = checksum(temporary)
+    if digest != wanted:
+        os.replace(temporary, cache / f"{name}.invalid-{digest[:12]}")
+        raise ValueError(f"ZIP checksum mismatch: {name}; got {digest}; expected {wanted}")
+    os.replace(temporary, cached)
+    return cached, digest
 
 def archives(args):
     start, end = month_range(args.month)
@@ -141,13 +163,13 @@ def hist_update(counter, values):
     for index in np.flatnonzero(counts):
         counter[int(index)+amin] += int(counts[index])
 
-def quantile_bin(hist, q):
+def quantile_bin(hist, q, *, upper=False):
     rank = max(1, math.ceil(sum(hist.values()) * q))
     cumulative = 0
     for code, count in sorted(hist.items()):
         cumulative += count
         if cumulative >= rank:
-            return 2 ** ((code + 0.5) / BINS_PER_DOUBLING)
+            return 2 ** ((code + (1.0 if upper else 0.5)) / BINS_PER_DOUBLING)
     raise ValueError("A rolling histogram is empty")
 
 class Thresholds:
@@ -194,7 +216,7 @@ class Thresholds:
         total = 30 * 86_400
         zeros = total-active
         clock_median = 0. if zeros >= total // 2 else quantile_bin(self.second, (total//2-zeros)/active)
-        return quantile_bin(self.trade, 0.99), 10 * active_median, 10 * clock_median
+        return quantile_bin(self.trade, 0.99, upper=True), 10 * active_median, 10 * clock_median
 
 def boundaries(keys):
     return np.r_[0, np.flatnonzero(keys[1:] != keys[:-1])+1]
@@ -237,13 +259,18 @@ class Outputs:
         self.paths = {}
         self.rows = Counter()
         self.previous_close = None
+        self.previous_ts = None
 
     def add(self, seconds, thresholds):
         threshold, burst, clock_burst = thresholds
         previous = np.r_[np.nan if self.previous_close is None else self.previous_close, seconds["close"][:-1]]
         body = np.abs(seconds["close"] / seconds["open"] - 1) * 1e4
         gap_move = np.abs(seconds["close"] / previous - 1) * 1e4
+        previous_ts = np.r_[seconds["open_time"][0] if self.previous_ts is None else self.previous_ts,
+                            seconds["open_time"][:-1]]
+        gap_move[seconds["open_time"] - previous_ts != 1000] = np.nan
         self.previous_close = seconds["close"][-1]
+        self.previous_ts = seconds["open_time"][-1]
         for width in KINDS:
             if width == 1 and self.args.no_1s:
                 continue
@@ -262,6 +289,12 @@ class Outputs:
                 rows["largest_1s_close_to_close_bp"] = np.fmax.reduceat(gap_move, starts)
                 rows["burst_seconds_clock_median"] = np.add.reduceat(seconds["volume"] > clock_burst, starts)
                 rows["burst_volume_threshold"] = np.full(len(rows["volume"]), burst)
+            threshold_fields = ["large_print_count", "large_print_volume", "large_print_qty_threshold"]
+            if width == 60:
+                threshold_fields += ["large_print_volume_share", "burst_seconds",
+                                     "burst_seconds_clock_median", "burst_volume_threshold"]
+            for field in threshold_fields:
+                rows[field] = pa.array(rows[field], mask=rows["warmup"])
             table = pa.table(rows)
             key = "flow1m" if width == 60 else f"{width}s"
             if key not in self.writers:

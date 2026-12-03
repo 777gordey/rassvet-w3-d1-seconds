@@ -32,6 +32,7 @@ jobs:
       SKETCH_INPUTS: ${{ toJSON(matrix.sketches) }}
       NO_1S: ${{ matrix.no_1s }}
       DAILY: ${{ matrix.daily }}
+      FULL_ARTIFACT: ${{ matrix.full_artifact }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
