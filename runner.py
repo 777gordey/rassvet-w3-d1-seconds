@@ -20,7 +20,17 @@ def run():
     def engine(which, which_month, folder, extra=()):
         cmd = [sys.executable, "-u", "engine.py", which, symbol, which_month, "--listing", listing,
                "--cache", str(cache), "--output", str(folder), *extra]
-        subprocess.run(cmd, check=True)
+        folder.mkdir(parents=True,exist_ok=True)
+        from collections import deque
+        last_lines=deque(maxlen=6)
+        with subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",
+                              errors="replace") as work:
+            for line in work.stdout:
+                print(line,end="",flush=True)
+                last_lines.append(line)
+            status=work.wait()
+        if status:
+            raise RuntimeError(f"Engine exit {status} in {which} {symbol} {which_month}:\n"+"".join(last_lines))
 
     if phase == "pilot":
         engine("sketch", "2021-04", sketches)
