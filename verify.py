@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import zipfile
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -65,7 +66,7 @@ def official(receipt, cache):
     periods = [month]
     if month == "2025-11" or all(len(item["name"].rsplit(".", 1)[0].split("-aggTrades-")[-1]) == 10
                                 for item in receipt["archives"]):
-        periods = [str(d) for d in days_between(max(start, day_for(receipt["first_ts"])), end)]
+        periods = [str(d) for d in days_between(max(start, date.fromisoformat(receipt["official_listing"])) if "official_listing" in receipt else max(start, day_for(receipt["first_ts"])), end)]
     for period in periods:
         for ts, row in official_rows(kline_path(symbol, period, cache)):
             if not (start <= day_for(ts) <= end) or ts in records:
@@ -74,6 +75,18 @@ def official(receipt, cache):
     if not records:
         raise ValueError("Missing official minute coverage")
     return records
+
+def parity_reason(want, got):
+    if want is None or got is None:
+        if want and got is None and not (want[1] or want[2]):
+            return None
+        return "missing_tick" if got is None else "missing_kline"
+    return "parity" if any((
+        want[0] != got[0],
+        abs(want[1]-got[1]) > max(abs(want[1])*0.001, 5e-9),
+        abs(want[2]-got[2]) > max(abs(want[2])*0.001, 5e-9),
+    )) else None
+
 
 def compare(folder, receipt, cache, flow_only=False):
     files = receipt["files"]
@@ -129,7 +142,7 @@ def compare(folder, receipt, cache, flow_only=False):
         failed_close += close_bad
         failed_volume += volume_bad
         failed_buy += buy_bad
-        if close_bad or volume_bad or buy_bad:
+        if parity_reason(want, got):
             errors.append((ts, "parity", want, got))
         day = str(day_for(ts))
         for store, i in ((day_base, 1), (day_buy, 2)):
@@ -150,9 +163,11 @@ def atomic(path, content):
     temporary.write_text(content, encoding="utf-8", newline="")
     os.replace(temporary, path)
 
-def verify(folder, cache, report, flow_only=False):
+def verify(folder, cache, report, flow_only=False, listing=None):
     report.mkdir(parents=True, exist_ok=True)
     receipt = json.loads((folder/"receipt.json").read_text(encoding="utf-8"))
+    if listing is not None:
+        receipt["official_listing"] = listing
     summary, errors = compare(folder, receipt, cache, flow_only)
     progress = {"summary": summary, "archive_sha256": receipt["archives"], "gaps": receipt["gaps"]}
     atomic(report/"verification.json", json.dumps(progress, indent=2)+"\n")

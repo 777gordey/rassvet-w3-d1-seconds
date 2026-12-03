@@ -60,7 +60,13 @@ def run():
                     target.write_bytes(data)
         engine(phase, month, out, ["--sketches", str(sketches)]
                + (["--no-1s"] if no_1s else []) + (["--daily"] if daily else []))
-        if env.get("FULL_ARTIFACT") != "true":
+        if env.get("FULL_ARTIFACT") == "true":
+            try:
+                subprocess.run([sys.executable, "-u", "minute_parity_repair.py", str(out), listing,
+                                str(sketches)], check=True, timeout=3600)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                print(f"Runner repair overlay unavailable; sending full original artifact: {exc}", flush=True)
+        else:
             try:
                 parity = verify(out, cache/"official", out/"runner-check")
             except Exception as exc:
