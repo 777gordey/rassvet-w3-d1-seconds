@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
+from decimal_volume import quantity_units
+
 from engine import (BASE, SEAL, SEAL_DAY, EPOCH, checksum, day_for, days_between,
                     download, month_range)
 
@@ -88,7 +90,7 @@ def compare(folder, receipt, cache, flow_only=False):
         check = {"open_time", "close_time", "volume"}
         if not check <= set(footer.schema.names):
             raise ValueError(f"Incomplete schema: {file['file']}")
-        count = volume = 0
+        count = volume = exact_bar_units = 0
         last = -1
         for batch in footer.iter_batches(columns=sorted(check)):
             ts, close, qty = (batch.column(name).to_numpy() for name in ("open_time", "close_time", "volume"))
@@ -96,9 +98,14 @@ def compare(folder, receipt, cache, flow_only=False):
             if ts[0] <= last or (np.diff(ts) <= 0).any():
                 raise ValueError(f"Non-monotone output timestamps: {file['file']}")
             count += len(ts)
+            if kind == "1s":
+                exact_bar_units += quantity_units(batch.column("volume"))
             volume = math.fsum((volume, math.fsum(qty)))
             last = int(ts[-1])
-        exact_qty = sum(row["raw_quantity_units"] for row in receipt["stats"].values()) / 100_000_000
+        source_units = sum(row["raw_quantity_units"] for row in receipt["stats"].values())
+        if kind == "1s" and exact_bar_units != source_units:
+            raise ValueError(f"Exact 1s Parquet quantity mismatch: {exact_bar_units} vs {source_units}")
+        exact_qty = source_units / 100_000_000
         if count != file["rows"] or not math.isclose(volume, exact_qty, rel_tol=1e-14, abs_tol=5e-9):
             raise ValueError(f"Volume conservation failure: {kind}: {count}, {volume} vs {exact_qty}")
     references = official(receipt, cache)

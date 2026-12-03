@@ -16,6 +16,8 @@ from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
+from decimal_volume import quantity_units
+
 if os.name == "nt":
     for setting in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[setting] = "1"
@@ -398,9 +400,12 @@ def engine(args):
         bar_total = math.fsum(seconds["volume"])
         if not math.isclose(raw_total, bar_total, rel_tol=1e-14, abs_tol=0.5/SCALE):
             raise ValueError(f"Tick quantity conservation failed on {day}: {raw_total} vs {bar_total}")
+        bar_units = quantity_units(seconds["volume"])
+        if bar_units != day_raw_unit_sum:
+            raise ValueError(f"Exact tick quantity mismatch on {day}: {bar_units} vs {day_raw_unit_sum}")
         key = str(day)
         stats[key] = {"tick_rows": day_ticks, "seconds_rows": len(seconds["volume"]),
-                      "raw_quantity_units": day_raw_unit_sum, "seconds_quantity": bar_total}
+                      "raw_quantity_units": day_raw_unit_sum, "seconds_quantity_units": bar_units, "seconds_quantity": bar_total}
         if pass1:
             second_hist = Counter()
             hist_update(second_hist, seconds["volume"])
