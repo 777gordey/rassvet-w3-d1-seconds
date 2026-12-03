@@ -216,19 +216,28 @@ def quantile_bin(hist, q, *, upper=False):
     raise ValueError("A rolling histogram is empty")
 
 class Thresholds:
-    def __init__(self, path, listing):
+    def __init__(self, path, listing, *, symbol=None, month=None):
         self.listing = listing
         self.days = {}
         self.first = None
         self.trade = Counter()
         self.second = Counter()
         if path:
-            for file in sorted(path.glob("*.json")):
+            files = sorted(path.glob("*.json"))
+            if month is not None:
+                start, end = month_range(month)
+                first_input = max(listing, max(listing,start)-timedelta(days=30))
+                # Each output day uses strictly earlier UTC dates.
+                wanted = {f"{symbol}_{str(d)[:7]}.json" for d in days_between(first_input,end-timedelta(days=1))}
+                files = [file for file in files if file.name in wanted]
+            for file in files:
                 payload = json.loads(file.read_text(encoding="utf-8"))
                 for day, sketch in payload["days"].items():
+                    key = date.fromisoformat(day)
+                    if month is not None and not first_input <= key < end:
+                        continue
                     normalized = {kind: Counter({int(k): v for k, v in sketch[kind].items()})
                                   for kind in ("trade", "second")}
-                    key = date.fromisoformat(day)
                     if key in self.days and self.days[key] != normalized:
                         raise ValueError(f"Conflicting sketches: {day}")
                     self.days[key] = normalized
@@ -357,7 +366,7 @@ def engine(args):
     start = time.monotonic()
     args.cache.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
-    thresholds = Thresholds(args.sketches, args.listing)
+    thresholds = Thresholds(args.sketches, args.listing, symbol=args.symbol, month=args.month)
     pass1 = args.phase == "sketch"
     if not pass1 and args.sketches is None:
         raise ValueError("Pass 2 needs pass-1 sketches")
