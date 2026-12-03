@@ -16,11 +16,19 @@ from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
+if os.name == "nt":
+    for setting in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[setting] = "1"
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as acsv
 import pyarrow.parquet as pq
+
+if os.name == "nt":
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
 
 BASE = "https://data.binance.vision/data/futures/um"
 SEAL = 1763164799999
@@ -227,14 +235,14 @@ class Thresholds:
             if month is not None:
                 start, end = month_range(month)
                 first_input = max(listing, max(listing,start)-timedelta(days=30))
-                # Each output day uses strictly earlier UTC dates.
-                wanted = {f"{symbol}_{str(d)[:7]}.json" for d in days_between(first_input,end-timedelta(days=1))}
+                # The build also verifies that pass 1 covered each output date. Thresholds still use only prior days.
+                wanted = {f"{symbol}_{str(d)[:7]}.json" for d in days_between(first_input,end)}
                 files = [file for file in files if file.name in wanted]
             for file in files:
                 payload = json.loads(file.read_text(encoding="utf-8"))
                 for day, sketch in payload["days"].items():
                     key = date.fromisoformat(day)
-                    if month is not None and not first_input <= key < end:
+                    if month is not None and not first_input <= key <= end:
                         continue
                     normalized = {kind: Counter({int(k): v for k, v in sketch[kind].items()})
                                   for kind in ("trade", "second")}
